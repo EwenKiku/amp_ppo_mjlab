@@ -2,7 +2,24 @@
 
 基于 **mjlab**（MuJoCo-Warp 驱动、Isaac Lab 风格 API）与 **rsl_rl**（扩展 `PPOAMP` 算法）的人形机器人 **PPO + AMP（Adversarial Motion Priors，对抗运动先验）** 强化学习运动控制框架。
 
-当前项目内置 **RoboParty RP1（24 DoF）** 人形机器人资产、参考动作数据集以及平地全向速度跟踪与步态风格模仿任务（`RP1-AMP-Flat`）。
+当前项目内置 **RoboParty RP1（24 DoF）** 人形机器人资产、参考动作数据集以及平地全向速度跟踪与步态风格模仿任务（`RP1-AMP-Flat`）。参考动作轨迹由重定向仓库 [EwenKiku/emr](https://github.com/EwenKiku/emr) 生成。
+
+---
+
+## 效果演示
+
+下面为 `RP1-AMP-Flat` 策略在 MuJoCo 仿真中的演示效果（权重：`logs/rsl_rl/rp1_amp/2026-12-08_23-44-56/model_13000.pt`，动图存放在 `doc/previews/`）：
+
+- **第一行（速度跟踪效果）**：右上角实时对比指令速度（橙色 `cmd`）与实际机身速度（青色 `act`），展示从行走平滑提速至慢跑及全向侧移/转向/倒走的速度跟踪精度。
+- **第二行（AMP 步态风格效果）**：展示自然摆臂步行与平滑急停站立，以及 `1.8 m/s` 高速慢跑下的拟人步态风格。
+
+| 前行变速跟踪 `0.6 → 1.8 m/s` | 全向速度跟踪（侧移 / 转向 / 倒走） |
+| --- | --- |
+| ![前行变速跟踪](doc/previews/rp1_track_accel.webp) | ![全向速度跟踪](doc/previews/rp1_track_omni.webp) |
+
+| AMP 风格：自然步行与急停站立 | AMP 风格：高速慢跑 `1.8 m/s` |
+| --- | --- |
+| ![自然步行与急停站立](doc/previews/rp1_style_walk_stop.webp) | ![高速慢跑风格](doc/previews/rp1_style_jog.webp) |
 
 ---
 
@@ -47,6 +64,7 @@
 
 ```text
 amp_ppo_mjlab/
+├── doc/previews/                     # README 演示动图 (.webp)
 ├── scripts/                          # 命令行入口脚本
 │   ├── train.py                      # PPO + AMP 训练入口（支持单卡/多卡与断点续训）
 │   ├── play.py                       # 策略可视化评估（加载时自动导出 ONNX）
@@ -197,6 +215,8 @@ python scripts/gamepad_vel_play.py \
 ---
 
 ## 动作数据工具
+
+> **参考轨迹来源**：本项目 `src/assets/motions/amp/rp1/` 中的 AMP 参考动作轨迹使用重定向仓库 [https://github.com/EwenKiku/emr](https://github.com/EwenKiku/emr) 生成。如需为新机器人或新动捕数据制作参考轨迹，可前往该仓库完成重定向后转换为下方 `.pkl` 格式。
 
 ### 参考动作可视化回放
 
