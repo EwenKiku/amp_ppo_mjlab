@@ -1,5 +1,0 @@
-WARNING Wed Dec  9 07:51:56 2026: Attach conflict when attaching 'rp1' to 'mjlab scene', policy is 'warning'
-timestep: parent has 0.002 (default), child has 0.005, keeping parent value
-integrator: parent has 0 (default), child has 3, keeping parent value
-memory: parent has -1 (default), child has 33554432, keeping parent value
-

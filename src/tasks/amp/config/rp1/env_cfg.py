@@ -89,6 +89,7 @@ def _observations(joints: SceneEntityCfg) -> dict[str, ObservationGroupCfg]:
   disc = {
     "base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel),
     "base_ang_vel": ObservationTermCfg(func=envs_mdp.base_ang_vel),
+    "projected_gravity": ObservationTermCfg(func=envs_mdp.projected_gravity),
     "joint_pos": ObservationTermCfg(func=amp_mdp.joint_pos, params={"asset_cfg": joints}),
     "joint_vel": ObservationTermCfg(func=amp_mdp.joint_vel, params={"asset_cfg": joints}),
     "key_body_pos_b": ObservationTermCfg(
@@ -97,19 +98,10 @@ def _observations(joints: SceneEntityCfg) -> dict[str, ObservationGroupCfg]:
     ),
   }
 
-  disc_demo = {
-    "ref_root_vel_b": ObservationTermCfg(func=amp_mdp.ref_root_vel_b, params={"command_name": "twist"}),
-    "ref_root_ang_vel_b": ObservationTermCfg(func=amp_mdp.ref_root_ang_vel_b, params={"command_name": "twist"}),
-    "ref_joint_pos": ObservationTermCfg(func=amp_mdp.ref_joint_pos, params={"command_name": "twist", "joint_names": None}),
-    "ref_joint_vel": ObservationTermCfg(func=amp_mdp.ref_joint_vel, params={"command_name": "twist", "joint_names": None}),
-    "ref_key_body_pos_b": ObservationTermCfg(func=amp_mdp.ref_key_body_pos_b, params={"command_name": "twist"}),
-  }
-
   return {
     "actor": ObservationGroupCfg(terms=actor, enable_corruption=True, history_length=5, history_ordering="time"),
     "critic": ObservationGroupCfg(terms=critic, enable_corruption=False, history_length=5, history_ordering="time"),
-    "disc": ObservationGroupCfg(terms=disc, enable_corruption=False, concatenate_dim=-1, history_length=10, flatten_history_dim=False),
-    "disc_demo": ObservationGroupCfg(terms=disc_demo, enable_corruption=False, concatenate_dim=-1),
+    "disc": ObservationGroupCfg(terms=disc, enable_corruption=False, concatenate_dim=-1, history_length=13, flatten_history_dim=False),
   }
 
 
@@ -373,7 +365,7 @@ def _events(play: bool) -> dict[str, EventTermCfg]:
     "final_obs": EventTermCfg(
       mode="step",
       func=amp_mdp.compute_final_obs,
-      params={"groups": ("disc", "disc_demo")},  # 防止reset是用的obs被丢弃
+      params={"groups": ("disc",), "command_name": "twist"},  # 快照当步指令并防止reset前终止obs被丢弃
     )
   }
 
@@ -439,8 +431,6 @@ def rp1_amp_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         motion_dir=MOTION_DIR,
         motion_weights=dict(MOTION_WEIGHTS),
         key_body_names=KEY_BODY_NAMES,
-        random_fetch=False,
-        velocity_matching=True,
         standing_threshold=0.05,
         target_fps=None,
         quaternion_order="wxyz",
@@ -448,6 +438,8 @@ def rp1_amp_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         velocity_stride_s=0.25,
         velocity_scales=(0.25, 0.25, 0.5),
         velocity_temperature=0.5,
+        velocity_uniform_ratio=0.3,
+        disc_obs_stride=3,
       ),
     },
     events=_events(play),

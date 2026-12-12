@@ -1,4 +1,4 @@
-"""AMP policy and reference motion observations."""
+"""AMP policy observations and terminal-step snapshot hook."""
 
 from __future__ import annotations
 
@@ -10,21 +10,11 @@ import torch
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
-from .commands import VelocityMotionCommand
-
 if TYPE_CHECKING:
-  from mjlab.envs import ManagerBasedRlEnv
   from mjlab.entity import Entity
+  from mjlab.envs import ManagerBasedRlEnv
 
 _ROBOT = SceneEntityCfg("robot")
-
-
-def _select_dofs(env, values: torch.Tensor, joint_names: tuple[str, ...] | None) -> torch.Tensor:
-  if joint_names is None:
-    return values
-  names = env.scene["robot"].joint_names
-  ids = [names.index(name) for name in joint_names]
-  return values[..., ids]
 
 
 def joint_pos(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = _ROBOT) -> torch.Tensor:
@@ -45,45 +35,28 @@ def key_body_pos_b(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg) -> torch.T
   return quat_apply_inverse(root_quat, rel).reshape(env.num_envs, -1)
 
 
-def _motion(env: ManagerBasedRlEnv, command_name: str) -> VelocityMotionCommand:
-  term = env.command_manager.get_term(command_name)
-  assert isinstance(term, VelocityMotionCommand)
-  return term
-
-
-def ref_root_vel_b(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
-  return _motion(env, command_name).get("root_vel_b")
-
-
-def ref_root_ang_vel_b(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
-  return _motion(env, command_name).get("root_ang_vel_b")
-
-
-def ref_joint_pos(env, command_name: str, joint_names: tuple[str, ...] | None = None) -> torch.Tensor:
-  return _select_dofs(env, _motion(env, command_name).get("dof_pos"), joint_names)
-
-
-def ref_joint_vel(env, command_name: str, joint_names: tuple[str, ...] | None = None) -> torch.Tensor:
-  return _select_dofs(env, _motion(env, command_name).get("dof_vel"), joint_names)
-
-
-def ref_key_body_pos_b(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
-  kb = _motion(env, command_name).get("key_body_pos_b")  # (N, S, M, 3)
-  return kb.reshape(*kb.shape[:2], -1)
-
-
 def compute_final_obs(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | None,
-  groups: tuple[str, ...] = ("disc", "disc_demo"),
+  groups: tuple[str, ...] = ("disc",),
+  command_name: str = "twist",
 ) -> None:
-  """Step event: preview the terminal observation of envs about to reset.
+  """Step event: snapshot pre-reset policy command and terminal discriminator obs.
 
-  Runs after termination and before auto-reset.  History buffers are cloned so the
-  live observation timelines are not advanced.  The result is consumed by
-  ``PPOAMP.process_env_step`` via ``extras["final_obs"]`` (masked by ``dones``).
+  Runs after termination/reward and before auto-reset/command resampling so
+  ``extras["amp_cmd"]`` and ``extras["amp_skip_disc"]`` always align with the
+  step's ``disc`` trajectory (for both surviving and terminated envs).  For envs
+  about to reset, history buffers are cloned so the live timelines are untouched
+  and ``extras["final_obs"]`` carries their true terminal observations.
   """
   del env_ids
+  cmd = env.command_manager.get_command(command_name)
+  env.extras["amp_cmd"] = cmd.clone()
+  limit = float(env.command_manager.get_term(command_name).cfg.standing_threshold)
+  env.extras["amp_skip_disc"] = (torch.linalg.norm(cmd[:, :2], dim=1) < limit) & (
+    cmd[:, 2].abs() < limit
+  )
+
   if not bool(env.reset_buf.any()):
     env.extras.pop("final_obs", None)
     return

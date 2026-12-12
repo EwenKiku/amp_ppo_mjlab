@@ -57,6 +57,8 @@ def rp1_amp_runner_cfg() -> RslRlOnPolicyRunnerCfg:
       desired_kl=0.01,
       max_grad_norm=1.0,
       amp_cfg={
+        "command_name": "twist",
+        "disc_symmetry_func": "src.tasks.amp.mdp.symmetry_rp1:mirror_disc_obs",
         "disc_obs_buffer_size": 100,
         "grad_penalty_scale": 10.0,
         "disc_trunk_weight_decay": 1.0e-3,
@@ -83,7 +85,6 @@ def rp1_amp_runner_cfg() -> RslRlOnPolicyRunnerCfg:
       "actor": ("actor",),
       "critic": ("critic",),
       "discriminator": ("disc",),
-      "discriminator_demonstration": ("disc_demo",),
     },
     experiment_name="rp1_amp",
     wandb_project="rp1_amp",

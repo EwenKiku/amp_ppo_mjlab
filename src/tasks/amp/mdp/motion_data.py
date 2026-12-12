@@ -100,60 +100,11 @@ def _ang_vel_world(quat: torch.Tensor, dt: float) -> torch.Tensor:
   return ang
 
 
-def _soft_velocity_weights(
-  segment_vel: torch.Tensor,
-  velocity: torch.Tensor,
-  prior: torch.Tensor,
-  usable: torch.Tensor,
-  *,
-  scales: tuple[float, float, float],
-  temperature: float,
-  standing_threshold: float,
-  max_distance: float | None = None,
-) -> torch.Tensor:
-  """Softmax sampling weights from 3D normalized velocity distance.
-
-  Each usable window is weighted by ``prior * exp(-d^2 / (2 * temperature^2))``,
-  where ``d`` is the Euclidean distance in ``(vx, vy, wz)`` divided by ``scales``.
-  Standing commands (and commands whose nearest usable window exceeds
-  ``max_distance``, if set) fall back to ``prior``.
-  """
-  scale = velocity.new_tensor(scales)
-  diff = (velocity[:, None, :] - segment_vel[None, :, :]) / scale
-  dist_sq = diff.square().sum(dim=-1)
-
-  valid = usable & (prior > 0)
-  log_prior = torch.log(prior.clamp_min(1e-12))
-  logits = -0.5 * dist_sq / (temperature * temperature) + log_prior[None, :]
-  logits = logits.masked_fill(~valid[None, :], float("-inf"))
-  weights = torch.softmax(logits, dim=-1)
-
-  cmd_planar = velocity[:, :2].norm(dim=-1)
-  cmd_yaw = velocity[:, 2].abs()
-  fallback_mask = (cmd_planar < standing_threshold) & (cmd_yaw < standing_threshold)
-  if max_distance is not None:
-    nearest_sq = dist_sq.masked_fill(~valid[None, :], float("inf")).min(dim=-1).values
-    fallback_mask = fallback_mask | (nearest_sq > max_distance * max_distance)
-
-  if fallback_mask.any():
-    fallback = prior / prior.sum().clamp_min(1e-12)
-    weights = torch.where(fallback_mask[:, None], fallback[None, :], weights)
-  return weights
-
-
-def _slerp(q0: torch.Tensor, q1: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-  """Batched slerp; ``t`` has shape (N,)."""
-  dot = (q0 * q1).sum(-1)
-  q1 = torch.where((dot < 0)[:, None], -q1, q1)
-  dot = dot.abs().clamp(max=1.0)
-  theta = torch.acos(dot)
-  sin_t = torch.sin(theta)
-  small = sin_t < 1e-6
-  safe = torch.where(small, torch.ones_like(sin_t), sin_t)
-  w0 = torch.where(small, 1.0 - t, torch.sin((1.0 - t) * theta) / safe)
-  w1 = torch.where(small, t, torch.sin(t * theta) / safe)
-  out = w0[:, None] * q0 + w1[:, None] * q1
-  return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+def _gumbel_max_choice(logits: torch.Tensor) -> torch.Tensor:
+  """Sample categorical indices via the Gumbel-Max trick: ``argmax(logits + Gumbel(0, 1))``."""
+  u = torch.empty_like(logits).uniform_(1e-6, 1.0 - 1e-6)
+  gumbel = -torch.log(-torch.log(u))
+  return (logits + gumbel).argmax(dim=-1)
 
 
 class MotionDataset:
@@ -254,40 +205,47 @@ class MotionDataset:
     starts[0] = 0
     self.motion_start_indices = torch.cumsum(starts, dim=0)
 
-    self.root_pos_w = torch.cat(root_pos)
-    self.root_quat = torch.cat(root_quat)
-    self.root_vel_w = torch.cat(root_vel)
-    self.root_ang_vel_w = torch.cat(root_ang_vel)
-    self.dof_pos = torch.cat(dof_pos)
-    self.dof_vel = torch.cat(dof_vel)
-    self.key_body_pos_w = torch.cat(key_body_pos)
-    self.num_dofs = self.dof_pos.shape[1]
-    self.num_key_bodies = self.key_body_pos_w.shape[1]
+    root_pos_w = torch.cat(root_pos)
+    root_quat = torch.cat(root_quat)
+    root_vel_w = torch.cat(root_vel)
+    root_ang_vel_w = torch.cat(root_ang_vel)
+    dof_pos_all = torch.cat(dof_pos)
+    dof_vel_all = torch.cat(dof_vel)
+    key_body_pos_w = torch.cat(key_body_pos)
+    self.num_dofs = dof_pos_all.shape[1]
+    self.num_key_bodies = key_body_pos_w.shape[1]
+
+    # Precompute body-frame discriminator features matching the ``disc`` obs group:
+    # (root_vel_b, root_ang_vel_b, projected_gravity_b, dof_pos, dof_vel, key_body_pos_b).
+    root_vel_b = quat_apply_inverse(root_quat, root_vel_w)
+    root_ang_vel_b = quat_apply_inverse(root_quat, root_ang_vel_w)
+    gravity_w = root_quat.new_tensor((0.0, 0.0, -1.0)).expand(root_quat.shape[0], 3)
+    projected_gravity_b = quat_apply_inverse(root_quat, gravity_w)
+    key_body_pos_b = quat_apply_inverse(
+      root_quat[:, None].expand(-1, self.num_key_bodies, -1),
+      key_body_pos_w - root_pos_w[:, None],
+    ).reshape(root_pos_w.shape[0], -1)
+    self.disc_features = torch.cat(
+      (
+        root_vel_b,
+        root_ang_vel_b,
+        projected_gravity_b,
+        dof_pos_all,
+        dof_vel_all,
+        key_body_pos_b,
+      ),
+      dim=-1,
+    ).contiguous()
+    self.disc_obs_dim = int(self.disc_features.shape[-1])
 
     # Same velocity the tracking reward compares against the command:
     # yaw-frame planar velocity and world-frame yaw rate.
-    vel_yaw = quat_apply_inverse(yaw_quat(self.root_quat), self.root_vel_w)
-    self.frame_vel = torch.cat((vel_yaw[:, :2], self.root_ang_vel_w[:, 2:3]), dim=-1).contiguous()
-    frame_ids = torch.repeat_interleave(
-      torch.arange(self.num_motions, device=device), self.motion_num_frames
-    )
-    local = torch.arange(self.frame_vel.shape[0], device=device) - self.motion_start_indices[frame_ids]
-    self.frame_motion_ids = frame_ids
-    self.frame_times = local.float() * self.motion_dt[frame_ids]
+    vel_yaw = quat_apply_inverse(yaw_quat(root_quat), root_vel_w)
+    self.frame_vel = torch.cat((vel_yaw[:, :2], root_ang_vel_w[:, 2:3]), dim=-1).contiguous()
 
   @property
   def num_motions(self) -> int:
     return int(self.motion_num_frames.numel())
-
-  def sample_motions(self, n: int) -> torch.Tensor:
-    return torch.multinomial(self.motion_weights, num_samples=n, replacement=True)
-
-  def sample_times(
-    self, motion_ids: torch.Tensor, truncate_time_end: float = 0.0
-  ) -> torch.Tensor:
-    duration = self.motion_durations[motion_ids]
-    valid = (duration - truncate_time_end).clamp_min(1e-6)
-    return torch.rand(motion_ids.shape, device=self.device) * valid
 
   def _clip_segments(self, window_s: float, stride_s: float) -> None:
     """Cache sliding windows on each clip's native frame grid, including its tail."""
@@ -326,79 +284,96 @@ class MotionDataset:
     self._segment_spec = (window_s, stride_s)
     self._sampling_spec = None
 
-  def match_velocity(
+  def sample_velocity_matched(
     self,
     velocity: torch.Tensor,
-    truncate_time_end: float,
     min_time: float = 0.0,
+    truncate_time_end: float = 0.0,
     *,
-    velocity_scales: tuple[float, float, float] = (0.2, 0.2, 0.4),
+    velocity_scales: tuple[float, float, float] = (0.25, 0.25, 0.5),
     velocity_temperature: float = 0.5,
-    max_distance: float | None = None,
+    uniform_ratio: float = 0.3,
     standing_threshold: float = 0.05,
-    match: bool = True,
     window_s: float = 1.0,
     stride_s: float = 0.25,
-  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return clip ids, sampled times and legal playback bounds for the newest frame.
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample ``(motion_ids, times)`` for a batch of policy commands ``(vx, vy, wz)``.
 
-    Reserve min_time of history and truncate_time_end of future inside each window.
-    Windows are sampled via a Gaussian softmax over 3D normalized velocity distance
-    weighted by clip priors and legal window spans.
+    Uses a hybrid strategy over sliding windows (local mean velocity):
+    - ``(1 - uniform_ratio)`` of the batch is soft-matched to ``velocity`` in
+      3D normalized velocity space via a Gaussian kernel + Gumbel-Max trick.
+    - ``uniform_ratio`` of the batch is sampled uniformly across clips (weighted
+      by ``motion_weights``, span-normalized) to guarantee full dataset coverage.
+    Purely stationary windows (below ``standing_threshold``) are excluded when
+    moving windows exist so standing frames do not pollute locomotion demos.
     """
-    if not match:
-      ids, times = self._sample_anywhere(velocity.shape[0], truncate_time_end, min_time)
-      lo = self.motion_durations[ids].clamp_max(min_time)
-      return ids, times, lo, (self.motion_durations[ids] - truncate_time_end).maximum(lo)
     if len(velocity_scales) != 3 or any(s <= 0.0 for s in velocity_scales):
       raise ValueError(f"velocity_scales must be 3 positive numbers, got {velocity_scales}.")
     if velocity_temperature <= 0.0:
       raise ValueError(f"velocity_temperature must be positive, got {velocity_temperature}.")
-    if max_distance is not None and max_distance <= 0.0:
-      raise ValueError(f"max_distance must be positive when set, got {max_distance}.")
+    if not (0.0 <= uniform_ratio <= 1.0):
+      raise ValueError(f"uniform_ratio must be in [0, 1], got {uniform_ratio}.")
+
     self._clip_segments(window_s, stride_s)
     ids = self.segment_motion_ids
-    if self._sampling_spec != (min_time, truncate_time_end):
+    spec = (min_time, truncate_time_end, standing_threshold)
+    if self._sampling_spec != spec:
       lo = self.segment_t0 + min_time
       hi = self.segment_t1.minimum(self.motion_durations[ids]) - truncate_time_end
       usable = hi >= lo - 1e-6
       if not usable.any():
         raise ValueError("No velocity window covers the required history and future.")
+      moving = (self.segment_vel[:, :2].norm(dim=-1) >= standing_threshold) | (
+        self.segment_vel[:, 2].abs() >= standing_threshold
+      )
+      if (usable & moving).any():
+        usable = usable & moving
       # Distribute each clip's weight across its usable windows in proportion to
       # their legal sampling span so clip weights remain independent of clip length.
       span = (hi - lo).clamp_min(1e-6)
       usable_span = usable.float() * span
       clip_span = torch.zeros_like(self.motion_weights).scatter_add_(0, ids, usable_span)
       prior = usable_span * self.motion_weights[ids] / clip_span[ids].clamp_min(1e-8)
-      self._sampling_bounds = (lo, hi, usable, prior)
-      self._sampling_spec = (min_time, truncate_time_end)
-    lo, hi, usable, prior = self._sampling_bounds
-    weights = _soft_velocity_weights(
-      self.segment_vel,
-      velocity,
-      prior,
-      usable,
-      scales=velocity_scales,
-      temperature=velocity_temperature,
-      standing_threshold=standing_threshold,
-      max_distance=max_distance,
+      prior = prior / prior.sum().clamp_min(1e-12)
+      valid = usable & (prior > 0)
+      log_prior = torch.log(prior.clamp_min(1e-12))
+      self._sampling_bounds = (lo, hi, valid, prior, log_prior)
+      self._sampling_spec = spec
+
+    lo, hi, valid, prior, log_prior = self._sampling_bounds
+    batch_size = velocity.shape[0]
+    choice = torch.empty(batch_size, dtype=torch.long, device=self.device)
+
+    if uniform_ratio >= 1.0:
+      use_uniform = torch.ones(batch_size, dtype=torch.bool, device=self.device)
+    elif uniform_ratio <= 0.0:
+      use_uniform = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
+    else:
+      use_uniform = torch.rand(batch_size, device=self.device) < uniform_ratio
+
+    # Standing commands (if any slipped through) fall back to uniform clip prior.
+    is_standing = (velocity[:, :2].norm(dim=-1) < standing_threshold) & (
+      velocity[:, 2].abs() < standing_threshold
     )
-    choice = torch.multinomial(weights, num_samples=1).squeeze(1)
+    use_uniform = use_uniform | is_standing
+
+    match_mask = ~use_uniform
+    if match_mask.any():
+      scale = velocity.new_tensor(velocity_scales)
+      diff = (velocity[match_mask, None, :] - self.segment_vel[None, :, :]) / scale
+      dist_sq = diff.square().sum(dim=-1)
+      logits = -0.5 * dist_sq / (velocity_temperature * velocity_temperature) + log_prior[None, :]
+      logits = logits.masked_fill(~valid[None, :], float("-inf"))
+      choice[match_mask] = _gumbel_max_choice(logits)
+
+    if use_uniform.any():
+      n_uni = int(use_uniform.sum().item())
+      choice[use_uniform] = torch.multinomial(prior, num_samples=n_uni, replacement=True)
+
     start = lo[choice]
     end = hi[choice].maximum(start)
-    time = start + torch.rand_like(start) * (end - start)
-    return ids[choice], time, start, end
-
-  def _sample_anywhere(
-    self, count: int, truncate_time_end: float, min_time: float
-  ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Uniform clip, then a uniform legal time inside it."""
-    motion_ids = self.sample_motions(count)
-    duration = self.motion_durations[motion_ids]
-    earliest = duration.clamp_max(min_time)
-    latest = (duration - truncate_time_end).clamp_min(earliest)
-    span = (latest - earliest).clamp_min(1e-6)
-    return motion_ids, earliest + torch.rand(count, device=self.device) * span
+    times = start + torch.rand_like(start) * (end - start)
+    return ids[choice], times
 
   def _frame_blend(self, motion_ids: torch.Tensor, times: torch.Tensor):
     duration = self.motion_durations[motion_ids]
@@ -411,27 +386,19 @@ class MotionDataset:
     start = self.motion_start_indices[motion_ids]
     return idx0 + start, idx1 + start, blend
 
-  def get_motion_state(
-    self, motion_ids: torch.Tensor, times: torch.Tensor
-  ) -> dict[str, torch.Tensor]:
-    i0, i1, blend = self._frame_blend(motion_ids, times)
-    b = blend[:, None]
-    root_quat = _slerp(self.root_quat[i0], self.root_quat[i1], blend)
-    root_pos_w = torch.lerp(self.root_pos_w[i0], self.root_pos_w[i1], b)
-    root_vel_w = torch.lerp(self.root_vel_w[i0], self.root_vel_w[i1], b)
-    root_ang_vel_w = torch.lerp(self.root_ang_vel_w[i0], self.root_ang_vel_w[i1], b)
-    key_body_pos_w = torch.lerp(self.key_body_pos_w[i0], self.key_body_pos_w[i1], b[:, None])
-    k = self.num_key_bodies
-    return {
-      "root_pos_w": root_pos_w,
-      "root_quat": root_quat,
-      "root_vel_w": root_vel_w,
-      "root_vel_b": quat_apply_inverse(root_quat, root_vel_w),
-      "root_ang_vel_w": root_ang_vel_w,
-      "root_ang_vel_b": quat_apply_inverse(root_quat, root_ang_vel_w),
-      "dof_pos": torch.lerp(self.dof_pos[i0], self.dof_pos[i1], b),
-      "dof_vel": torch.lerp(self.dof_vel[i0], self.dof_vel[i1], b),
-      "key_body_pos_b": quat_apply_inverse(
-        root_quat[:, None].expand(-1, k, -1), key_body_pos_w - root_pos_w[:, None]
-      ),
-    }
+  def sample_disc_trajectories(
+    self,
+    motion_ids: torch.Tensor,
+    times: torch.Tensor,
+    step_offsets: torch.Tensor,
+  ) -> torch.Tensor:
+    """Fetch interpolated discriminator feature windows of shape ``(B, S, disc_obs_dim)``."""
+    b = motion_ids.shape[0]
+    s = step_offsets.shape[0]
+    frame_times = times[:, None] + step_offsets[None, :]
+    i0, i1, blend = self._frame_blend(
+      motion_ids.repeat_interleave(s),
+      frame_times.reshape(-1),
+    )
+    feat = torch.lerp(self.disc_features[i0], self.disc_features[i1], blend[:, None])
+    return feat.view(b, s, self.disc_obs_dim)
